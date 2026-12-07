@@ -5107,6 +5107,14 @@ function savSameSurname(a, b){
   return !a || !b || a===b || a.startsWith(b) || b.startsWith(a);
 }
 const savC = v => Math.round(v*100);
+function savRecsFromRows(rows){
+  const recs = [];
+  rows.forEach(x=>{
+    if (savC(x.dep)) recs.push({ date:x.date, type:'deposit',    amount:Math.round(x.dep*100)/100, notes:x.notes });
+    if (savC(x.wd))  recs.push({ date:x.date, type:'withdrawal', amount:Math.round(x.wd*100)/100,  notes:x.notes });
+  });
+  return recs;
+}
 function savDetailPreview(raw, map, fileName){
   const { hdr, c } = map;
   const byEmp = new Map();
@@ -5140,7 +5148,8 @@ function savDetailPreview(raw, map, fileName){
     if (e && !savSameSurname(e.surname, g.surname)) { item.sheetSurname = g.surname; plan.warn.push(item); return; }
     if (appBal===payBal) { plan.match++; return; }
     // payroll lines → app records (keeps the payroll balance exactly; adds an opening line if the sheet doesn't start at zero)
-    const recs = g.rows.map(x=>({ date:x.date, type:x.dep?'deposit':'withdrawal', amount:Math.round((x.dep||x.wd)*100)/100, notes:x.notes }));
+    // A payslip line can carry a deposit AND a withdrawal at once — both are kept, as two records.
+    const recs = savRecsFromRows(g.rows);
     const gap = payBal - sumDW;
     if (Math.abs(gap)>=1) recs.unshift({ date:g.rows[0].date, type:gap>0?'deposit':'withdrawal', amount:Math.abs(gap)/100, notes:'Opening balance per payroll' });
     item.recs = recs;
