@@ -622,6 +622,7 @@ body.view-only .editor-only{display:none!important}
       <div class="search-row">
         <input type="text" id="hp-search" placeholder="Search name or emp no…" oninput="renderHolidayPay()">
         <button class="btn btn-primary btn-sm" title="Excel sheet with every employee's holiday pay per month and in total — for payroll" onclick="exportHolidayPayPayroll()">⬇ Export for payroll</button>
+        <button class="btn btn-outline btn-sm" title="Excel sheet with every week from 1 August: the %, the reason, what could have been received and what was lost — used to print combined statements" onclick="exportHolidayPayWeekly()">⬇ Export weekly detail (from 1 Aug)</button>
         <button class="btn btn-outline btn-sm editor-only" title="Import weekly payslip summary export — adds new weeks only, no duplicates" onclick="document.getElementById('fi-holidaypay').click()">⬆ Import Payslip Sheet</button>
         <span id="import-badge-holidaypay" style="font-size:11px;color:var(--muted);align-self:center;white-space:nowrap"></span>
       </div>
@@ -3160,6 +3161,69 @@ function exportHolidayPayPayroll(){
   XLSX.utils.book_append_sheet(wb, notes, 'Notes');
   XLSX.writeFile(wb, `Holiday_Pay_Payroll_${pair.year}_${new Date().toISOString().slice(0,10)}.xlsx`);
   showToast(`Exported ${rows.length} employees`);
+}
+
+
+// ── Export weekly detail: every payslip week from 1 August (permanent AND temporary), with % applied, reason and what was lost ──
+// Always the whole payroll year of the period on screen (permanent 1 Nov – 31 Oct + temporary 1 Jan – 31 Dec), whatever the Aug–Oct tick-boxes say.
+function hpWeekReason(r, c){
+  const fmtHrs = hh => `${hh.toFixed(2)} hrs`;
+  let reason = '';
+  if (c.type==='permanent') {
+    if (c.pct < c.rules.t1Pct) {
+      const nos = empNosToMatch(r.empNo);
+      const ov = (r.weekStart && r.weekEnd) ? db.leave.filter(l=>nos.includes(String(l.empNo).trim()) && l.startDate && l.endDate && l.startDate<=r.weekEnd && l.endDate>=r.weekStart) : [];
+      reason = ov.length ? ov.map(l=>`${l.leaveType} (${daysBetween(l.startDate,l.endDate)}d)`).join(', ') : `${fmtHrs(c.grossLostH)} short worked`;
+    }
+    if (c.offsetH > 0) {
+      const parts = [];
+      if (c.inc.sick) parts.push(`${c.inc.sick} sick day${c.inc.sick>1?'s':''}`);
+      if (c.inc.fam) parts.push(`${c.inc.fam} family day${c.inc.fam>1?'s':''}`);
+      reason += (reason?' · ':'') + `${parts.join(' + ')} counted as worked`;
+    }
+  }
+  return reason;
+}
+function exportHolidayPayWeekly(){
+  if (typeof XLSX==='undefined') { showToast('The Excel tool did not load — check the internet connection and refresh', false); return; }
+  hpCache = {};
+  const pair = hpPayrollPair(hpSelectedPer());
+  const from = `${pair.year}-08-01`;
+  const recs = [];
+  [pair.perm, pair.temp].forEach(p=>{
+    const { kind, yr } = hpPerParse(p);
+    db.hp.forEach(r=>{ const st = hpStmtOf(r); if (st && st.kind===kind && st.yr===yr && (r.weekEnd||'')>=from) recs.push({ r, p }); });
+  });
+  if (!recs.length) { showToast('No weeks from 1 Aug to export for this period', false); return; }
+  const rows = recs.map(({r,p})=>{
+    const c = hpCalc(r), e = findEmp(r.empNo);
+    const could = Math.max(c.potPay, c.pay);
+    return { empNo:r.empNo, name: e ? `${e.surname} ${e.initials}`.trim() : `Emp ${r.empNo} (not on employee list)`, e,
+             kind: c.type==='temporary' ? 'Temporary' : 'Permanent', start: r.weekStart || hpIsoShift(r.weekEnd,-6), end: r.weekEnd,
+             days: c.type==='temporary' ? Math.round(c.days*100)/100 : null, pct: c.type==='permanent' ? c.pct : null,
+             pay: c.pay, could: Math.round(could*100)/100, lost: Math.round(Math.max(0, could-c.pay)*100)/100,
+             reason: hpWeekReason(r, c), statement: hpStmtInfo(r.empNo, p).label };
+  }).sort((a,b)=>(a.e?0:1)-(b.e?0:1) || (a.e?a.e.surname:'').localeCompare(b.e?b.e.surname:'',undefined,{sensitivity:'base'})
+                 || (a.e?a.e.initials||'':'').localeCompare(b.e?b.e.initials||'':'',undefined,{sensitivity:'base'})
+                 || String(a.empNo).localeCompare(String(b.empNo),undefined,{numeric:true}) || a.end.localeCompare(b.end));
+  const head = ['Emp No.','Employee','Week type','Week start','Week ending','Days accrued (temporary)','% applied (permanent)','Holiday pay','Could have received','Lost','Reason'];
+  const aoa = [head, ...rows.map(r=>[String(r.empNo), r.name, r.kind, r.start, r.end, r.days, r.pct, Math.round(r.pay*100)/100, r.could, r.lost, r.reason])];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  for (let R=1; R<aoa.length; R++) for (const C of [7,8,9]) { const cell = ws[XLSX.utils.encode_cell({r:R,c:C})]; if (cell && typeof cell.v==='number') cell.z = '#,##0.00'; }
+  ws['!cols'] = [{wch:9},{wch:30},{wch:11},{wch:12},{wch:12},{wch:14},{wch:12},{wch:12},{wch:14},{wch:10},{wch:44}];
+  ws['!freeze'] = { xSplit:2, ySplit:1 };
+  const notes = XLSX.utils.aoa_to_sheet([
+    ['Holiday pay — every week ending on or after 1 Aug '+pair.year],
+    ['Permanent staff: '+hpPerLabel(pair.perm).split(' ·')[0]+' · Temporary staff: '+hpPerLabel(pair.temp).split(' ·')[0]],
+    ['Could have received = the holiday pay if no time had been lost that week. Lost = could have received − holiday pay.'],
+    ['Exported '+new Date().toISOString().slice(0,10)+' · '+rows.length+' weeks · '+new Set(rows.map(r=>r.empNo)).size+' employees']
+  ]);
+  notes['!cols'] = [{wch:110}];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Weeks from 1 Aug');
+  XLSX.utils.book_append_sheet(wb, notes, 'Notes');
+  XLSX.writeFile(wb, `Holiday_Pay_Weekly_${pair.year}_${new Date().toISOString().slice(0,10)}.xlsx`);
+  showToast(`Exported ${rows.length} weeks for ${new Set(rows.map(r=>r.empNo)).size} employees`);
 }
 
 // ── Rules panel ──
