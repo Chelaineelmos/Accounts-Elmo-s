@@ -2868,17 +2868,19 @@ function hpPerParse(p){
 }
 function hpPerNorm(p){ if (p==null || p==='') return hpSelectedPer(); const x = hpPerParse(p); return hpPerStr(x.kind, x.yr); }
 function hpPerEnd(p){ const {kind,yr}=hpPerParse(p); return kind==='T' ? `${yr}-12-31` : `${yr+1}-10-31`; }
-function hpPerLabel(p){ const {kind,yr}=hpPerParse(p); return kind==='T' ? `1 Jan ${yr} – 31 Dec ${yr}` : hpYearLabel(yr) + (hpAugOn(p) ? ` · only 1 Aug – 31 Oct ${yr+1}` : ''); }
-// "Only 1 Aug – 31 Oct": for a permanent holiday year, count just the last three months (the earlier months were done in the other payroll system).
-// Remembered on this computer, per holiday year. The 2025/26 year starts with it switched on.
-let hpAugSet = (()=>{ try { const v = JSON.parse(localStorage.getItem('hpAugOnly')); if (Array.isArray(v)) return new Set(v); } catch(e){} return new Set(['P2025']); })();
-function hpAugOn(p){ const x = hpPerParse(p); return x.kind==='P' && hpAugSet.has('P'+x.yr); }
-function hpWinFrom(p){ const x = hpPerParse(p); return hpAugOn(p) ? `${x.yr+1}-08-01` : ''; }
+function hpPerLabel(p){ const {kind,yr}=hpPerParse(p); const base = kind==='T' ? `1 Jan ${yr} – 31 Dec ${yr}` : hpYearLabel(yr); return base + (hpAugOn(p) ? ` · only 1 Aug – 31 Oct ${hpWinYear(p)}` : ''); }
+// "Only 1 Aug – 31 Oct": count just the last three months (the earlier months were done in the other payroll system).
+// Works for permanent holiday years (1 Nov – 31 Oct) and for temporary calendar years (1 Jan – 31 Dec).
+// Remembered on this computer, per period. The 2025/26 year (permanent P2025 and temporary T2026) starts with it switched on.
+let hpAugSet = (()=>{ try { const v = JSON.parse(localStorage.getItem('hpAugOnly2')); if (Array.isArray(v)) return new Set(v); } catch(e){} return new Set(['P2025','T2026']); })();
+function hpWinYear(p){ const x = hpPerParse(p); return x.kind==='P' ? x.yr+1 : x.yr; }   // the year the Aug–Oct falls in
+function hpAugOn(p){ const x = hpPerParse(p); return hpAugSet.has(x.kind+x.yr); }
+function hpWinFrom(p){ return hpAugOn(p) ? `${hpWinYear(p)}-08-01` : ''; }
+function hpWinTo(p){ return hpAugOn(p) ? `${hpWinYear(p)}-10-31` : ''; }
 function hpToggleAug(on){
   const per = hpSelectedPer();
-  if (hpPerParse(per).kind!=='P') return;
   if (on) hpAugSet.add(per); else hpAugSet.delete(per);
-  try { localStorage.setItem('hpAugOnly', JSON.stringify([...hpAugSet])); } catch(e){}
+  try { localStorage.setItem('hpAugOnly2', JSON.stringify([...hpAugSet])); } catch(e){}
   renderHolidayPay();
 }
 function hpPerName(p){ return hpPerParse(p).kind==='T' ? 'Temporary employees' : 'Permanent employees'; }
@@ -2906,16 +2908,17 @@ function hpStmtInfo(empNo, p){
     from = `${yr}-11-01`; to = `${yr+1}-10-31`;
     if (pd && pd>=`${yr+1}-01-01` && pd<=to) { conv = true; from = `${yr+1}-01-01`; }
   }
-  const win = hpWinFrom(p);                                // set when only 1 Aug – 31 Oct is being counted
+  const win = hpWinFrom(p), winTo = hpWinTo(p);            // set when only 1 Aug – 31 Oct is being counted
   const shownFrom = (win && win>from) ? win : from;
+  const shownTo = (winTo && winTo<to) ? winTo : to;
   return { kind, yr, conv, pd, from, to, win,
            leaveFrom: (pd && pd>from) ? pd : from,       // the sick/family allowance starts when they became permanent (and still counts from the real start of the year)
-           label: `${hpDmy(shownFrom)} – ${hpDmy(to)}` };
+           label: `${hpDmy(shownFrom)} – ${hpDmy(shownTo)}` };
 }
 function hpPeriodRecs(p){
   const { kind, yr } = hpPerParse(p);
-  const win = hpWinFrom(p);
-  return db.hp.filter(r=>{ const s = hpStmtOf(r); return s && s.kind===kind && s.yr===yr && (!win || (r.weekEnd||'')>=win); });
+  const win = hpWinFrom(p), winTo = hpWinTo(p);
+  return db.hp.filter(r=>{ const s = hpStmtOf(r); return s && s.kind===kind && s.yr===yr && (!win || ((r.weekEnd||'')>=win && (r.weekEnd||'')<=winTo)); });
 }
 function hpStmtRecs(empNo, p){
   return hpPeriodRecs(p).filter(r=>r.empNo===empNo).sort((a,b)=>(a.weekEnd||'').localeCompare(b.weekEnd||''));
@@ -3039,10 +3042,9 @@ function renderHolidayPay(){
     : '(permanent staff · 1 Nov – 31 Oct · staff who went permanent during the year show 1 Jan – 31 Oct)';
   const augWrap = document.getElementById('hp-aug-wrap');
   if (augWrap) {
-    const isP = hpPerParse(per).kind==='P';
-    augWrap.style.display = isP ? '' : 'none';
+    augWrap.style.display = '';
     document.getElementById('hp-aug').checked = hpAugOn(per);
-    document.getElementById('hp-aug-text').textContent = `Only count 1 Aug – 31 Oct ${hpPerParse(per).yr+1}`;
+    document.getElementById('hp-aug-text').textContent = `Only count 1 Aug – 31 Oct ${hpWinYear(per)}`;
   }
 
   const q = (document.getElementById('hp-search').value||'').toLowerCase();
@@ -3097,11 +3099,8 @@ function hpPayrollData(per){
   hpCache = {};
   const pair = hpPayrollPair(per);
   const recs = [];
-  const augOnly = hpAugOn(pair.perm);
-  [pair.perm, pair.temp].forEach(p=>hpPeriodRecs(p).forEach(r=>{
-    if (augOnly && p===pair.temp && !(r.weekEnd>=`${pair.year}-08-01` && r.weekEnd<=`${pair.year}-10-31`)) return;   // same three months for temporary staff
-    recs.push({ r, p });
-  }));
+  const augOnly = hpAugOn(pair.perm) || hpAugOn(pair.temp);
+  [pair.perm, pair.temp].forEach(p=>hpPeriodRecs(p).forEach(r=>recs.push({ r, p })));
   const by = {}, monthSet = new Set();
   recs.forEach(({r,p})=>{
     const mk = r.weekEnd.slice(0,7);
@@ -3151,7 +3150,7 @@ function exportHolidayPayPayroll(){
     ['Permanent staff: '+hpPerLabel(pair.perm)+' (staff who went permanent during the year: 1 Jan – 31 Oct)'],
     ['Temporary staff: '+hpPerLabel(pair.temp)],
     ['Each week is counted in the month its week-ending date falls in.'],
-    ...(augOnly ? [['ONLY 1 Aug – 31 Oct '+pair.year+' is included (the earlier months were done in the other payroll system), for permanent and temporary staff.']] : []),
+    ...(augOnly ? [['ONLY 1 Aug – 31 Oct '+pair.year+' is included (the earlier months were done in the other payroll system)'+(hpAugOn(pair.perm)&&hpAugOn(pair.temp)?', for permanent and temporary staff.':(hpAugOn(pair.perm)?', permanent staff only.':', temporary staff only.'))]] : []),
     [augOnly ? 'Total = the holiday pay due for 1 Aug – 31 Oct only, calculated with the rules and dates in the Staff Manager.' : 'Total = the holiday pay due for the whole period, calculated with the rules and dates in the Staff Manager.'],
     ['Exported '+new Date().toISOString().slice(0,10)+' · '+rows.length+' employees']
   ]);
