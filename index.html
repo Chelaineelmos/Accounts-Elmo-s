@@ -630,6 +630,7 @@ body.view-only .editor-only{display:none!important}
         <label id="hp-aug-wrap" style="display:inline-flex;align-items:center;gap:5px;margin-left:10px;padding:3px 9px;border:1px solid var(--border);border-radius:6px;background:#FFF8E1;color:#333;font-weight:600;cursor:pointer"><input type="checkbox" id="hp-aug" onchange="hpToggleAug(this.checked)"> <span id="hp-aug-text"></span></label></div>
     </div>
     <div style="padding:10px 18px 4px">
+      <div id="hp-fix-banner"></div>
       <details class="hp-panel" id="hp-rules-panel">
         <summary>⚙ Calculation rules <span id="hp-rules-count" class="hp-pc"></span></summary>
         <div class="hp-pbody">
@@ -3079,12 +3080,13 @@ function renderHolidayPay(){
       <td style="font-size:12px;color:var(--muted)">${r.e ? (r.e.employmentType||'—') : '—'}${sub}</td>
       <td style="text-align:center">${r.weeks}</td>
       <td style="text-align:right;font-weight:700">${fmt2(r.total)}</td>
-      <td style="white-space:nowrap"><button class="btn btn-outline btn-sm" onclick="openHpBreakdown('${r.empNo}','${per}')">🔍 Breakdown</button> <button class="btn btn-outline btn-sm" onclick="printHolidayPayReport('${r.empNo}','${per}')">🖨 Print PDF</button></td>
+      <td style="white-space:nowrap"><button class="btn btn-outline btn-sm" onclick="openHpBreakdown('${r.empNo}','${per}')">🔍 Breakdown</button> ${!pd ? `<button class="btn btn-outline btn-sm editor-only" title="Change this employee's imported weeks between Temporary and Permanent" onclick="hpSetEmpWeekType('${r.empNo}','${hpEmpWeeksType(r.empNo)==='temporary'?'permanent':'temporary'}')">⇄ ${hpEmpWeeksType(r.empNo)==='temporary'?'Make permanent':'Make temporary'}</button> ` : ''}<button class="btn btn-outline btn-sm" onclick="printHolidayPayReport('${r.empNo}','${per}')">🖨 Print PDF</button></td>
     </tr>`;
   }).join('') : '<tr><td colspan="6" class="empty"><div class="ico">🏖️</div>No holiday pay records for this period yet</td></tr>';
 
   renderHpRules();
   renderHpPerm(per);
+  renderHpFixBanner();
 }
 
 // ── Export for payroll: every employee (permanent + temporary), holiday pay per month and in total ──
@@ -3224,6 +3226,69 @@ function exportHolidayPayWeekly(){
   XLSX.utils.book_append_sheet(wb, notes, 'Notes');
   XLSX.writeFile(wb, `Holiday_Pay_Weekly_${pair.year}_${new Date().toISOString().slice(0,10)}.xlsx`);
   showToast(`Exported ${rows.length} weeks for ${new Set(rows.map(r=>r.empNo)).size} employees`);
+}
+
+
+// ── Fix week dates saved one day early, and change an employee's weeks between Temporary / Permanent ──
+// Older imports read "9/14/26" as local midnight and then converted to UTC, which saved every week one day early (Tue instead of Wed).
+// Every payslip week ends on a Wednesday, so a week ending on a Tuesday is one of those.
+function hpEmpWeeksType(empNo){ const t = db.hp.filter(r=>r.empNo===empNo).map(r=>r.calcType||'permanent'); return t.length && t.every(x=>x==='temporary') ? 'temporary' : 'permanent'; }
+function hpEarlyWeeks(){ return db.hp.filter(r=>r.weekEnd && new Date(r.weekEnd+'T00:00:00').getDay()===2); }
+function renderHpFixBanner(){
+  const el = document.getElementById('hp-fix-banner'); if (!el) return;
+  const n = hpEarlyWeeks().length;
+  el.innerHTML = n ? `<div style="margin:8px 0 4px;padding:10px 14px;background:#FFF3CD;border:1px solid #E0B84C;border-radius:8px;font-size:13px;color:#5c4400">
+    <b>⚠ ${n} imported weeks were saved one day early</b> (they end on a Tuesday instead of a Wednesday). That can put a sick/unpaid leave day into the wrong week and change the % for that week.
+    <button class="btn btn-primary btn-sm editor-only" style="margin-left:8px" onclick="hpFixDates()">Fix the dates now</button></div>` : '';
+}
+async function hpFixDates(){
+  const list = hpEarlyWeeks();
+  if (!list.length) { showToast('Nothing to fix — all weeks already end on a Wednesday'); return; }
+  if (!confirm(`Move ${list.length} weeks forward by one day (so they end on a Wednesday)?\n\nA backup of the old dates will be downloaded first. Holiday pay is recalculated afterwards, so some totals can change.`)) return;
+  try {
+    if (typeof XLSX!=='undefined') {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Id','Emp No.','Source no.','Week start','Week end'], ...list.map(r=>[r.id, String(r.empNo), r.sourceNo, r.weekStart, r.weekEnd])]), 'Dates before fix');
+      XLSX.writeFile(wb, `week_dates_before_fix_${new Date().toISOString().slice(0,10)}.xlsx`);
+    }
+    showLoader(`Fixing week dates… (0 / ${list.length})`);
+    const moved = list.map(r=>({ ...r, weekStart: r.weekStart ? hpIsoShift(r.weekStart, 1) : r.weekStart, weekEnd: hpIsoShift(r.weekEnd, 1) }));
+    hpCache = {};
+    for (let i=0; i<moved.length; i+=200) {
+      const batch = moved.slice(i, i+200).map(h=>({
+        id: h.id, source_no: h.sourceNo, emp_no: h.empNo, week_start: h.weekStart||null, week_end: h.weekEnd||null,
+        employee_group: h.employeeGroup, normal_time_due: h.normalTimeDue, actual_hours: h.actualHours, rate: h.rate,
+        calc_type: h.calcType, holiday_pay: h.holidayPay
+      }));
+      await supa('POST','holiday_pay',batch);
+      setLoaderPct(Math.round((i+batch.length)/moved.length*100));
+    }
+    const byId = new Map(moved.map(r=>[r.id, r]));
+    db.hp.forEach(r=>{ const m = byId.get(r.id); if (m) { r.weekStart = m.weekStart; r.weekEnd = m.weekEnd; } });
+    hpCache = {};
+    hideLoader();
+    showToast(`✅ ${moved.length} weeks moved to the right day`);
+    renderHolidayPay();
+  } catch(err) { hideLoader(); showToast('Could not fix the dates: ' + err.message, false); }
+}
+async function hpSetEmpWeekType(empNo, type){
+  const recs = db.hp.filter(r=>r.empNo===empNo && (r.calcType||'permanent')!==type);
+  const e = findEmp(empNo);
+  if (!recs.length) return;
+  if (!confirm(`Change ${recs.length} imported week(s) of ${e ? e.surname+' '+e.initials : empNo} to ${type==='temporary'?'TEMPORARY':'PERMANENT'}?\n\nTheir holiday pay will be recalculated with the ${type==='temporary'?'temporary':'permanent'} rules.`)) return;
+  try {
+    showLoader('Saving…');
+    hpCache = {};
+    const upd = recs.map(r=>{ const n = { ...r, calcType: type }; n.holidayPay = hpCalc(n).pay; return n; });
+    await supa('POST','holiday_pay', upd.map(h=>({
+      id: h.id, source_no: h.sourceNo, emp_no: h.empNo, week_start: h.weekStart||null, week_end: h.weekEnd||null,
+      employee_group: h.employeeGroup, normal_time_due: h.normalTimeDue, actual_hours: h.actualHours, rate: h.rate,
+      calc_type: h.calcType, holiday_pay: h.holidayPay })));
+    const byId = new Map(upd.map(r=>[r.id, r]));
+    db.hp.forEach(r=>{ const m = byId.get(r.id); if (m) { r.calcType = m.calcType; r.holidayPay = m.holidayPay; } });
+    hpCache = {};
+    hideLoader(); showToast(`✅ ${upd.length} week(s) changed to ${type}`); renderHolidayPay();
+  } catch(err) { hideLoader(); showToast('Could not save: ' + err.message, false); }
 }
 
 // ── Rules panel ──
@@ -5089,9 +5154,14 @@ function fmtISODate(raw) {
   }
   // YYYY-MM-DD already
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
-  // Try JS date parse
+  // Excel date cells come through as text like "9/14/26" = month/day/year
+  if (/^\d{1,2}\/\d{1,2}\/\d{2}$/.test(raw)) {
+    const [m,d,y] = raw.split('/');
+    return `20${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;
+  }
+  // Try JS date parse — read the LOCAL date (toISOString would shift it back a day in South Africa)
   const dt = new Date(raw);
-  if (!isNaN(dt)) return dt.toISOString().slice(0,10);
+  if (!isNaN(dt)) return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
   return '';
 }
 
