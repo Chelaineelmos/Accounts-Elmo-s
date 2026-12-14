@@ -5507,6 +5507,8 @@ async function importLoansFile(input) {
     if (cur.length) blocks.push(cur);
 
     let newLoanCount = 0, newRepayCount = 0, dupeCount = 0, skipped = 0;
+    const seenLoanIds = new Set();      // loans that are in this file
+    const tooMuchRepaid = [];           // app shows MORE repaid than the payroll file
     const loansToInsert = [];
     const repaymentsToInsert = []; // { loan_id, ...fields }
 
@@ -5568,11 +5570,36 @@ async function importLoansFile(input) {
         repaymentsToInsert.push({ loan_id: loan.id, ...rep });
         newRepayCount++;
       }
+
+      // Bring the loan in line with the balance your payroll system shows at the end of the block.
+      // Covers "Previous payments" lines (one lump for older payments), "Interim payment / write off"
+      // lines and anything else that has no payslip number. Re-importing is safe: once the loan
+      // agrees with the file, nothing more is added.
+      seenLoanIds.add(loan.id);
+      const fbRaw = parseFloat(String(block[block.length - 1][8] || '').replace(/,/g,''));
+      if (!isNaN(fbRaw)) {
+        const finalBal = Math.abs(fbRaw) < 0.005 ? 0 : fbRaw;
+        const appRepaid = loan.repayments.reduce((t, r) => t + Number(r.amount), 0);
+        const diff = Math.round((loanAmount - finalBal - appRepaid) * 100) / 100;
+        if (diff > 0.004) {
+          const rep = { id: uid(), date: loanDate, amount: diff, notes: 'Previous payments (brought forward from payroll)' };
+          loan.repayments.push(rep);
+          repaymentsToInsert.push({ loan_id: loan.id, ...rep });
+          newRepayCount++;
+        } else if (diff < -0.004) {
+          tooMuchRepaid.push({ loan, extra: -diff });
+        }
+      }
     });
+
+    // Loans of current employees that the app still shows as open but that are not in this file at all
+    const notInFile = () => db.loans.filter(l => !seenLoanIds.has(l.id) && isCurrentEmployee(l.empNo) && loanBal(l) > 0.004);
 
     if (!newLoanCount && !newRepayCount) {
       showToast(dupeCount ? `No new loan activity — all ${dupeCount} payments already imported` : 'No valid loan rows found in file', dupeCount > 0);
       if (dupeCount) recordImport('loans');
+      renderLoans(); renderDashboard();
+      showLoanReconcile(notInFile(), tooMuchRepaid);
       return;
     }
 
@@ -5595,11 +5622,53 @@ async function importLoansFile(input) {
       recordImport('loans');
       renderLoans();
       renderDashboard();
+      showLoanReconcile(notInFile(), tooMuchRepaid);
     } catch (err) {
       hideLoader();
       showToast('Import error: ' + err.message, false);
     }
   });
+}
+
+// After a Loans import: list loans where the app and the payroll file disagree.
+function showLoanReconcile(openNotInFile, tooMuch) {
+  const old = document.getElementById('loan-recon'); if (old) old.remove();
+  if (!openNotInFile.length && !tooMuch.length) return;
+  const esc2 = x => String(x == null ? '' : x).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const row = (l, val) => `<tr><td style="padding:3px 8px">${esc2(empName(l.empNo))}</td><td style="padding:3px 8px">${esc2(fmtDate(l.date))}</td><td style="padding:3px 8px">${esc2(l.notes||'')}</td><td style="padding:3px 8px;text-align:right">${fmt2(l.amount)}</td><td style="padding:3px 8px;text-align:right"><b>${fmt2(val)}</b></td></tr>`;
+  const head = c => `<thead><tr style="text-align:left;font-size:11px;color:#666"><th style="padding:3px 8px">Employee</th><th style="padding:3px 8px">Loan date</th><th style="padding:3px 8px">Description</th><th style="padding:3px 8px;text-align:right">Loan amount</th><th style="padding:3px 8px;text-align:right">${c}</th></tr></thead>`;
+  const tot = openNotInFile.reduce((t, l) => t + loanBal(l), 0);
+  const el = document.createElement('div');
+  el.id = 'loan-recon';
+  el.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px';
+  el.innerHTML = `<div style="background:#fff;border-radius:10px;max-width:820px;width:100%;max-height:90vh;overflow:auto;padding:18px 20px;font-size:13px">
+    <h3 style="margin:0 0 8px">Loans that do not agree with your payroll file</h3>
+    ${openNotInFile.length ? `<p style="margin:8px 0"><b>${openNotInFile.length} loan(s) the app shows as still owing (${fmt2(tot)}), but that are not in the file you imported.</b> If your file is the complete Loans export, these are probably old, duplicate or already paid off in the payroll system.</p>
+    <table style="width:100%;border-collapse:collapse">${head('Balance in app')}<tbody>${openNotInFile.map(l => row(l, loanBal(l))).join('')}</tbody></table>` : ''}
+    ${tooMuch.length ? `<p style="margin:14px 0 6px"><b>${tooMuch.length} loan(s) where the app shows more repaid than the payroll file.</b> Nothing was changed on these; check their repayments on the Loans tab.</p>
+    <table style="width:100%;border-collapse:collapse">${head('Extra repaid in app')}<tbody>${tooMuch.map(x => row(x.loan, x.extra)).join('')}</tbody></table>` : ''}
+    <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+      <button class="btn btn-outline" onclick="document.getElementById('loan-recon').remove()">Leave as is</button>
+      ${openNotInFile.length ? `<button class="btn btn-primary editor-only" id="loan-recon-go">Mark the ${openNotInFile.length} loan(s) above as settled</button>` : ''}
+    </div></div>`;
+  document.body.appendChild(el);
+  const go = document.getElementById('loan-recon-go');
+  if (go) go.onclick = async () => {
+    if (!confirm(`Mark ${openNotInFile.length} loan(s) totalling ${fmt2(tot)} as settled?\n\nOnly do this if the file you imported was the complete Loans export from your payroll system.`)) return;
+    showLoader('Settling loans…');
+    try {
+      const d = new Date(); const today = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+      const rows = [];
+      openNotInFile.forEach(l => {
+        const rep = { id: uid(), date: today, amount: Math.round(loanBal(l) * 100) / 100, notes: 'Settled – not open in payroll Loans export' };
+        l.repayments.push(rep);
+        rows.push({ id: rep.id, loan_id: l.id, date: rep.date, amount: rep.amount, notes: rep.notes });
+      });
+      for (let i = 0; i < rows.length; i += 200) await supa('POST', 'loan_repayments', rows.slice(i, i + 200));
+      hideLoader(); el.remove(); renderLoans(); renderDashboard();
+      showToast(`✅ ${rows.length} loan(s) marked as settled`);
+    } catch (err) { hideLoader(); showToast('Error: ' + err.message, false); }
+  };
 }
 
 // ── Result toast ──────────────────────────────────────────────────────────────
