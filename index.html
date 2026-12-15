@@ -671,6 +671,14 @@ body.view-only .editor-only{display:none!important}
         <div class="ri">🏖️</div>
         <div><div class="rt">Holiday Pay Reports</div><div class="rd">Permanent and temporary reports — tick the statements you want and print only those</div></div>
       </div>
+      <div class="rep-tile" onclick="openLongService()">
+        <div class="ri">🏅</div>
+        <div><div class="rt">Long Service Awards</div><div class="rd">Employees reaching 10, 20 and 30 years of service</div></div>
+      </div>
+      <div class="rep-tile" onclick="openFullAttendance()">
+        <div class="ri">⭐</div>
+        <div><div class="rt">Full Attendance</div><div class="rd">Employees with no leave days from 1 Jan to date (from the leave records)</div></div>
+      </div>
     </div>
   </div>
 
@@ -715,6 +723,34 @@ body.view-only .editor-only{display:none!important}
 
   <!-- Holiday Pay Reports: one holiday year -->
   <div class="card" id="rep-hpyear-card" style="display:none"></div>
+
+  <!-- Long Service Awards -->
+  <div class="card" id="rep-longsvc-card" style="display:none">
+    <div class="card-header">
+      <h2>🏅 Long Service Awards</h2>
+      <div class="search-row">
+        <select id="ls-year" onchange="lsChange(this.value)"></select>
+        <button class="btn btn-outline btn-sm" onclick="exportLongService()">⬇ Excel</button>
+        <button class="btn btn-outline btn-sm" onclick="printLongService()">🖨 Print</button>
+        <button class="btn btn-outline btn-sm" onclick="showReportsHome()">← Back</button>
+      </div>
+    </div>
+    <div id="ls-body"></div>
+  </div>
+
+  <!-- Full Attendance -->
+  <div class="card" id="rep-fullatt-card" style="display:none">
+    <div class="card-header">
+      <h2>⭐ Full Attendance</h2>
+      <div class="search-row">
+        <select id="fa-year" onchange="faChange(this.value)"></select>
+        <button class="btn btn-outline btn-sm" onclick="exportFullAttendance()">⬇ Excel</button>
+        <button class="btn btn-outline btn-sm" onclick="printFullAttendance()">🖨 Print</button>
+        <button class="btn btn-outline btn-sm" onclick="showReportsHome()">← Back</button>
+      </div>
+    </div>
+    <div id="fa-body"></div>
+  </div>
 </div>
 
 <!-- NOTES -->
@@ -4305,9 +4341,155 @@ function evCompute(r){
 }
 function evShow(which){
   document.getElementById('tab-reports').querySelector('.card').style.display = which==='home' ? '' : 'none';
-  [['list','rep-evlist-card'],['form','rep-evform-card'],['hpyears','rep-hpyears-card'],['hpyear','rep-hpyear-card']]
+  [['list','rep-evlist-card'],['form','rep-evform-card'],['hpyears','rep-hpyears-card'],['hpyear','rep-hpyear-card'],['longsvc','rep-longsvc-card'],['fullatt','rep-fullatt-card']]
     .forEach(([k,id])=>{ document.getElementById(id).style.display = which===k ? '' : 'none'; });
 }
+
+// ═══ LONG SERVICE AWARDS & FULL ATTENDANCE (Reports tab) ═══════════════════════
+const LS_MILESTONES = [10, 20, 30];
+const FA_LIMIT_MIN = 120;                       // "lost less than 2 hours in the year"
+let lsYear = null;                              // null = this year, 'all' = everyone who has reached it
+function lsTodayIso(){ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function lsStartIso(e){ const s=String(e.startDate||'').slice(0,10); return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ''; }
+function lsAnniv(startIso, n){ const [y,m,d]=startIso.split('-'); return (Number(y)+n)+'-'+m+'-'+d; }
+function lsNm(e){ return `${e.surname||''}, ${e.displayName||e.initials||''}`; }
+function lsFmt(iso){ const p=String(iso||'').split('-'); return p.length===3 ? `${p[2]}/${p[1]}/${p[0]}` : ''; }
+function lsYearNow(){ return Number(lsTodayIso().slice(0,4)); }
+function lsData(){
+  const today = lsTodayIso(), yr = lsYear==null ? lsYearNow() : lsYear;
+  const noStart = db.emp.filter(e=>!lsStartIso(e)).length;
+  const blocks = LS_MILESTONES.map(n=>{
+    const rows = [];
+    db.emp.forEach(e=>{
+      const st = lsStartIso(e); if(!st) return;
+      const an = lsAnniv(st, n);
+      const ok = yr==='all' ? an<=today : Number(an.slice(0,4))===yr;
+      if(ok) rows.push({ empNo:e.empNo, name:lsNm(e), dept:e.department||'', start:st, anniv:an, reached: an<=today });
+    });
+    rows.sort((a,b)=>a.anniv.localeCompare(b.anniv)||a.name.localeCompare(b.name));
+    return { n, rows };
+  });
+  return { yr, noStart, blocks };
+}
+function lsChange(v){ lsYear = v==='all' ? 'all' : Number(v); renderLongService(); }
+function openLongService(){ evShow('longsvc'); renderLongService(); }
+function lsTableHtml(b, forPrint){
+  const th = 'style="text-align:left;padding:4px 8px;font-size:11px;color:#666;border-bottom:1px solid #ddd"';
+  const td = 'style="padding:4px 8px;border-bottom:1px solid #eee"';
+  if(!b.rows.length) return `<div style="padding:8px 18px 14px;font-size:13px;color:var(--muted)">No employees.</div>`;
+  return `<div class="tbl-wrap"><table><thead><tr><th>Emp No.</th><th>Employee</th><th>Department</th><th>Start date</th><th>${b.n}-year anniversary</th><th>Status</th></tr></thead><tbody>${
+    b.rows.map(r=>`<tr><td>${noteEsc(r.empNo)}</td><td><strong>${noteEsc(r.name)}</strong></td><td>${noteEsc(r.dept)}</td><td>${lsFmt(r.start)}</td><td>${lsFmt(r.anniv)}</td><td>${r.reached?'<span style="color:var(--green);font-weight:700">✓ Reached</span>':'<span style="color:var(--orange);font-weight:700">Coming up</span>'}</td></tr>`).join('')
+  }</tbody></table></div>`;
+}
+function renderLongService(){
+  const d = lsData(), now = lsYearNow();
+  const sel = document.getElementById('ls-year');
+  let opts = `<option value="all" ${d.yr==='all'?'selected':''}>Everyone who has reached it</option>`;
+  for(let y=now+5; y>=now-5; y--) opts += `<option value="${y}" ${d.yr===y?'selected':''}>Anniversary in ${y}${y===now?' (this year)':''}</option>`;
+  sel.innerHTML = opts;
+  document.getElementById('ls-body').innerHTML =
+    `<div style="padding:8px 18px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--border)">Worked out from each employee's start date. ${d.yr==='all'?'Showing everyone who has completed at least 10, 20 or 30 years.':`Showing employees whose anniversary falls in ${d.yr}.`}${d.noStart?` <b style="color:var(--orange)">${d.noStart} employee(s) have no start date and are left out.</b>`:''}</div>` +
+    d.blocks.map(b=>`<div style="padding:14px 18px 6px;font-weight:700;font-size:14px">${b.n} years <span style="font-weight:400;font-size:12px;color:var(--muted)">— ${b.rows.length} employee${b.rows.length===1?'':'s'}</span></div>${lsTableHtml(b)}`).join('');
+}
+function exportLongService(){
+  if (typeof XLSX==='undefined') { showToast('The Excel tool did not load — check the internet connection and refresh', false); return; }
+  const d = lsData(), wb = XLSX.utils.book_new();
+  d.blocks.forEach(b=>{
+    const aoa = [['Emp No.','Employee','Department','Start date','Anniversary','Status']].concat(b.rows.map(r=>[r.empNo,r.name,r.dept,lsFmt(r.start),lsFmt(r.anniv),r.reached?'Reached':'Coming up']));
+    const ws = XLSX.utils.aoa_to_sheet(aoa); ws['!cols']=[{wch:9},{wch:30},{wch:18},{wch:12},{wch:12},{wch:11}];
+    XLSX.utils.book_append_sheet(wb, ws, `${b.n} years`);
+  });
+  XLSX.writeFile(wb, `Long_Service_${d.yr==='all'?'all':d.yr}_${lsTodayIso()}.xlsx`);
+}
+function printLongService(){
+  const d = lsData(), logoImg = document.querySelector('header img');
+  document.getElementById('hp-print').innerHTML = `
+    <style>@page{size:A4 portrait;margin:12mm} .rp table{width:100%;border-collapse:collapse;font-size:11px;margin-bottom:12px} .rp th,.rp td{padding:3px 6px;border-bottom:1px solid #ddd;text-align:left}</style>
+    <div class="rp" style="padding:10px 20px;font-family:Arial,sans-serif">
+      <img src="${logoImg?logoImg.src:''}" alt="" style="height:44px;margin-bottom:8px">
+      <h2 style="margin:0 0 4px">Long Service Awards — ${d.yr==='all'?'everyone who has reached the milestone':'anniversaries in '+d.yr}</h2>
+      ${d.blocks.map(b=>`<h3 style="margin:14px 0 4px">${b.n} years (${b.rows.length})</h3>${b.rows.length?`<table><thead><tr><th>Emp No.</th><th>Employee</th><th>Department</th><th>Start date</th><th>Anniversary</th><th>Status</th></tr></thead><tbody>${b.rows.map(r=>`<tr><td>${noteEsc(r.empNo)}</td><td>${noteEsc(r.name)}</td><td>${noteEsc(r.dept)}</td><td>${lsFmt(r.start)}</td><td>${lsFmt(r.anniv)}</td><td>${r.reached?'Reached':'Coming up'}</td></tr>`).join('')}</tbody></table>`:'<div style="font-size:12px;color:#666">No employees.</div>'}`).join('')}
+    </div>`;
+  setTimeout(()=>window.print(), 150);
+}
+
+// Full attendance: current employees with NO leave days (from the Leave records) from 1 Jan of the year to date.
+// Every leave type counts (sick, unpaid, family, maternity, other); only Monday–Friday days count.
+let faYear = null;
+function faYearNow(){ return Number(lsTodayIso().slice(0,4)); }
+function faLeaveDays(e, from, to){
+  const nos = empNosToMatch(e.empNo); let n = 0;
+  db.leave.forEach(r=>{
+    if(!nos.includes(String(r.empNo).trim())) return;
+    const rs = String(r.startDate||'').slice(0,10); if(!rs) return;
+    const re = String(r.endDate||'').slice(0,10) || rs;
+    const a = rs > from ? rs : from, b = re < to ? re : to;
+    if(b >= a) n += daysBetween(a, b);
+  });
+  return n;
+}
+function faData(y){
+  const now = faYearNow(); y = y || faYear || now;
+  const from = `${y}-01-01`, to = y===now ? lsTodayIso() : `${y}-12-31`;
+  const full = [], part = []; let withLeave = 0, total = 0;
+  db.emp.forEach(e=>{
+    const st = lsStartIso(e);
+    if(st && st > to) return;                       // had not started yet
+    total++;
+    if(faLeaveDays(e, from, to) > 0){ withLeave++; return; }
+    const row = { empNo:e.empNo, name:lsNm(e), dept:e.department||'', start:st };
+    (st && st <= from ? full : part).push(row);
+  });
+  const byName = (a,b)=>a.name.localeCompare(b.name);
+  full.sort(byName); part.sort(byName);
+  const nLeaveRecs = db.leave.filter(r=>{ const rs=String(r.startDate||'').slice(0,10), re=String(r.endDate||'').slice(0,10)||rs; return rs<=to && re>=from; }).length;
+  return { y, now, from, to, full, part, withLeave, total, nLeaveRecs };
+}
+function faPeriod(D){ return `1 Jan ${D.y} – ${D.y===D.now?'to date ('+lsFmt(D.to)+')':'31 Dec '+D.y}`; }
+function faChange(v){ faYear = Number(v); renderFullAttendance(); }
+function openFullAttendance(){ evShow('fullatt'); renderFullAttendance(); }
+function faTable(rows, withStart){
+  if(!rows.length) return `<div style="padding:4px 18px 10px;font-size:13px;color:var(--muted)">No employees.</div>`;
+  return `<div class="tbl-wrap"><table><thead><tr><th>Emp No.</th><th>Employee</th><th>Department</th><th>Start date</th></tr></thead><tbody>${
+    rows.map(r=>`<tr><td>${noteEsc(r.empNo)}</td><td><strong>${noteEsc(r.name)}</strong></td><td>${noteEsc(r.dept)}</td><td>${r.start?lsFmt(r.start):'<span style="color:var(--orange)">not on record</span>'}</td></tr>`).join('')
+  }</tbody></table></div>`;
+}
+function renderFullAttendance(){
+  const D = faData(), now = D.now;
+  let opts = ''; for(let y=now; y>=now-5; y--) opts += `<option value="${y}" ${y===D.y?'selected':''}>${y}${y===now?' (1 Jan to date)':''}</option>`;
+  const sel = document.getElementById('fa-year'); if(sel) sel.innerHTML = opts;
+  document.getElementById('fa-body').innerHTML =
+    `<div style="padding:8px 18px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--border)">Employees with <b>no leave days at all</b> on the Leave records from ${faPeriod(D)}. Every leave type counts (sick, unpaid, family responsibility, maternity, other); only Monday–Friday days are counted.</div>` +
+    (D.nLeaveRecs===0?`<div style="margin:6px 18px;font-size:12px;background:#FFF6E5;border:1px solid #F0D9A8;border-radius:6px;padding:6px 10px">⚠ There are no leave records at all for ${D.y}, so everyone shows as full attendance. Check that the leave has been captured.</div>`:'') +
+    `<div style="padding:14px 18px 4px;font-weight:700;font-size:14px">Full attendance ${D.y} <span style="font-weight:400;font-size:12px;color:var(--muted)">— ${D.full.length} employee${D.full.length===1?'':'s'} (${D.withLeave} of ${D.total} had leave)</span></div>` +
+    faTable(D.full) +
+    (D.part.length?`<div style="padding:16px 18px 4px;font-weight:700;font-size:14px">No leave, but not employed for the whole period <span style="font-weight:400;font-size:12px;color:var(--muted)">— ${D.part.length} employee${D.part.length===1?'':'s'} (started after 1 Jan, or no start date)</span></div>${faTable(D.part)}`:'');
+}
+function exportFullAttendance(){
+  if (typeof XLSX==='undefined') { showToast('The Excel tool did not load — check the internet connection and refresh', false); return; }
+  const D = faData(), wb = XLSX.utils.book_new();
+  const mk = rows => [['Emp No.','Employee','Department','Start date']].concat(rows.map(r=>[r.empNo,r.name,r.dept,r.start?lsFmt(r.start):'']));
+  const ws1 = XLSX.utils.aoa_to_sheet([[`Full attendance — no leave days, ${faPeriod(D)}`],[]].concat(mk(D.full)));
+  const ws2 = XLSX.utils.aoa_to_sheet([[`No leave, but not employed for the whole period (started after 1 Jan or no start date), ${faPeriod(D)}`],[]].concat(mk(D.part)));
+  [ws1,ws2].forEach(w=>w['!cols']=[{wch:9},{wch:30},{wch:18},{wch:12}]);
+  XLSX.utils.book_append_sheet(wb, ws1, 'Full attendance'); XLSX.utils.book_append_sheet(wb, ws2, 'Part period');
+  XLSX.writeFile(wb, `Full_Attendance_${D.y}_${lsTodayIso()}.xlsx`);
+}
+function printFullAttendance(){
+  const D = faData(), logoImg = document.querySelector('header img');
+  const tbl = rows => rows.length ? `<table><thead><tr><th>Emp No.</th><th>Employee</th><th>Department</th><th>Start date</th></tr></thead><tbody>${rows.map(r=>`<tr><td>${noteEsc(r.empNo)}</td><td>${noteEsc(r.name)}</td><td>${noteEsc(r.dept)}</td><td>${r.start?lsFmt(r.start):''}</td></tr>`).join('')}</tbody></table>` : '<div style="font-size:12px;color:#666">No employees.</div>';
+  document.getElementById('hp-print').innerHTML = `
+    <style>@page{size:A4 portrait;margin:12mm} .rp table{width:100%;border-collapse:collapse;font-size:11px;margin-bottom:12px} .rp th,.rp td{padding:3px 6px;border-bottom:1px solid #ddd;text-align:left}</style>
+    <div class="rp" style="padding:10px 20px;font-family:Arial,sans-serif">
+      <img src="${logoImg?logoImg.src:''}" alt="" style="height:44px;margin-bottom:8px">
+      <h2 style="margin:0 0 2px">Full Attendance — no leave days</h2>
+      <div style="font-size:12px;color:#555;margin-bottom:8px">${noteEsc(faPeriod(D))}</div>
+      <h3 style="margin:10px 0 4px">Employed the whole period (${D.full.length})</h3>${tbl(D.full)}
+      ${D.part.length?`<h3 style="margin:14px 0 4px">No leave, but not employed for the whole period (${D.part.length})</h3>${tbl(D.part)}`:''}
+    </div>`;
+  setTimeout(()=>window.print(), 150);
+}
+
 function showReportsHome(){ evCurrentEmp = null; evViewId = null; evShow('home'); }
 function openEvalList(){ evShow('list'); renderEvalList(); }
 
